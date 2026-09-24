@@ -300,11 +300,17 @@ where
                 }
 
                 // Handle PING requests from heartbeat loop
-                Some(()) = ping_rx.recv() => {
-                    if write.send(Message::Text("PING".into())).await.is_err() {
-                        break;
+                ping = ping_rx.recv() => match ping {
+                    Some(()) => {
+                        if write.send(Message::Text("PING".into())).await.is_err() {
+                            break;
+                        }
                     }
-                }
+                    // The heartbeat loop has returned: a PONG never came. Matched as `Some(())`,
+                    // this arm was silently disabled and the dead socket kept the loop waiting on
+                    // `read` forever, so the connection never reconnected or resubscribed.
+                    None => break,
+                },
 
                 // Check if connection is still active
                 else => {
