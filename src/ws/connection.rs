@@ -235,6 +235,22 @@ where
     ) -> Result<()> {
         let (mut write, mut read) = ws_stream.split();
 
+        // The subscription goes out before the first PING. Polymarket closes a socket whose first
+        // frame is not a subscription (1008 "invalid subscription payload"), and on a reconnect the
+        // subscription is re-sent from the reconnection handler's task while the heartbeat below
+        // pings the moment it starts. Serialising a few hundred assets took longer than that, so
+        // the PING won every time: each new socket was closed, and the next one lost the same race,
+        // a reconnect loop that delivered nothing until the process restarted.
+        //
+        // On a first connection the subscription is already queued; on a reconnect it arrives
+        // within milliseconds. A channel with nothing to send is left to its heartbeat after one
+        // interval, as before.
+        if let Ok(Some(text)) = timeout(config.heartbeat_interval, sender_rx.recv()).await
+            && write.send(Message::Text(text.into())).await.is_err()
+        {
+            return Ok(());
+        }
+
         // Channel to notify heartbeat loop when PONG is received
         let (pong_tx, pong_rx) = watch::channel(Instant::now());
         let (ping_tx, mut ping_rx) = mpsc::unbounded_channel();
