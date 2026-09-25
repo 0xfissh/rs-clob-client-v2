@@ -106,10 +106,14 @@ impl SubscriptionManager {
 
     /// Start the reconnection handler that re-subscribes on connection recovery.
     pub fn start_reconnection_handler(self: &Arc<Self>) {
-        let this = Arc::clone(self);
+        // Weak, so the handler does not keep alive the connection it watches. Held strongly, its
+        // `ConnectionManager` kept a sender open that the connection loop waits to see closed
+        // before it stops, while the handler waited for the loop to stop before letting go: a
+        // dropped client's socket stayed open forever.
+        let this = Arc::downgrade(self);
+        let mut state_rx = self.connection.state_receiver();
 
         tokio::spawn(async move {
-            let mut state_rx = this.connection.state_receiver();
             let mut was_connected = state_rx.borrow().is_connected();
 
             loop {
@@ -127,6 +131,7 @@ impl SubscriptionManager {
                             // Reconnect to subscriptions
                             #[cfg(feature = "tracing")]
                             tracing::debug!("WebSocket reconnected, re-establishing subscriptions");
+                            let Some(this) = this.upgrade() else { break };
                             this.resubscribe_all();
                         }
                         was_connected = true;
