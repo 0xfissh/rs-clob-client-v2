@@ -196,6 +196,14 @@ where
                         #[cfg(not(feature = "tracing"))]
                         let _: &_ = &e;
                     }
+
+                    // A connection that ended because nothing holds it any more is not
+                    // reconnected: the check at the top of the loop would stop it, but only after
+                    // a backoff spent waiting to open a socket nobody wants.
+                    if sender_rx.is_closed() {
+                        _ = state_tx.send(ConnectionState::Disconnected);
+                        break;
+                    }
                 }
                 Err(e) => {
                     let error = Error::with_source(Kind::WebSocket, WsError::Connection(e));
@@ -309,11 +317,20 @@ where
                 }
 
                 // Handle outgoing messages from subscriptions
-                Some(text) = sender_rx.recv() => {
-                    if write.send(Message::Text(text.into())).await.is_err() {
+                text = sender_rx.recv() => match text {
+                    Some(text) => {
+                        if write.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Every handle on this connection has been dropped. Matched as `Some(text)`,
+                    // this arm was silently disabled while the read and PING arms kept the socket
+                    // open, answering heartbeats, for the life of the process.
+                    None => {
+                        _ = write.send(Message::Close(None)).await;
                         break;
                     }
-                }
+                },
 
                 // Handle PING requests from heartbeat loop
                 ping = ping_rx.recv() => match ping {
