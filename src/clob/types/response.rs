@@ -802,6 +802,19 @@ pub struct ClobMarketInfoResponse {
     pub taker_base_fee: Option<Decimal>,
     #[serde(rename = "rfqe", default)]
     pub rfq_enabled: bool,
+    /// The market's protocol (`v`). `"v2"` is a Polymarket V2 market whose outcomes are
+    /// positions, not CTF tokens: orders on it must be built with `position_id` and are signed
+    /// against Exchange V3. Absent on CTF markets.
+    #[serde(rename = "v", default)]
+    pub version: Option<String>,
+}
+
+impl ClobMarketInfoResponse {
+    /// Whether this market's outcomes are Polymarket V2 positions (traded on Exchange V3).
+    #[must_use]
+    pub fn is_position_market(&self) -> bool {
+        self.version.as_deref() == Some("v2")
+    }
 }
 
 #[non_exhaustive]
