@@ -88,7 +88,6 @@ impl SubscriptionManager {
 
         tokio::spawn(async move {
             let mut state_rx = this.connection.state_receiver();
-            let mut was_connected = state_rx.borrow().is_connected();
 
             loop {
                 // Wait for next state change
@@ -101,13 +100,16 @@ impl SubscriptionManager {
 
                 match state {
                     ConnectionState::Connected { .. } => {
-                        if was_connected {
+                        // Any connection after the first is a reconnect, whether or not its
+                        // predecessor's states were seen: a first connection that closed before
+                        // this task woke leaves a single `Connected` for two connections, and the
+                        // second, with nothing queued, would send PING first and be closed.
+                        if this.connection.connections() > 1 {
                             // Reconnect to subscriptions
                             #[cfg(feature = "tracing")]
                             tracing::debug!("RTDS reconnected, re-establishing subscriptions");
                             this.resubscribe_all();
                         }
-                        was_connected = true;
                     }
                     ConnectionState::Disconnected => {
                         // Connection permanently closed
