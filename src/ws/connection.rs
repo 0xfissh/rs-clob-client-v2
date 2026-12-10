@@ -5,6 +5,8 @@
 
 use std::fmt::Debug;
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use backoff::backoff::Backoff as _;
@@ -100,6 +102,8 @@ where
     sender_tx: mpsc::UnboundedSender<String>,
     /// Broadcast sender for incoming messages
     broadcast_tx: broadcast::Sender<M>,
+    /// Connections opened so far, counted before each one's `Connected` is sent
+    connections: Arc<AtomicU64>,
     /// Phantom data for unused type parameters
     _phantom: PhantomData<P>,
 }
@@ -124,6 +128,8 @@ where
         let connection_endpoint = endpoint;
         let broadcast_tx_clone = broadcast_tx.clone();
         let state_tx_clone = state_tx.clone();
+        let connections = Arc::new(AtomicU64::new(0));
+        let connections_clone = Arc::clone(&connections);
 
         tokio::spawn(async move {
             Self::connection_loop(
@@ -133,6 +139,7 @@ where
                 broadcast_tx_clone,
                 parser,
                 state_tx_clone,
+                connections_clone,
             )
             .await;
         });
@@ -142,6 +149,7 @@ where
             state_rx,
             sender_tx,
             broadcast_tx,
+            connections,
             _phantom: PhantomData,
         })
     }
@@ -154,6 +162,7 @@ where
         broadcast_tx: broadcast::Sender<M>,
         parser: P,
         state_tx: watch::Sender<ConnectionState>,
+        connections: Arc<AtomicU64>,
     ) {
         let mut attempt = 0_u32;
         let mut backoff: backoff::ExponentialBackoff = config.reconnect.clone().into();
@@ -176,6 +185,7 @@ where
                 Ok((ws_stream, _)) => {
                     attempt = 0;
                     backoff.reset();
+                    connections.fetch_add(1, Ordering::AcqRel);
                     _ = state_tx.send(ConnectionState::Connected {
                         since: Instant::now(),
                     });
@@ -443,6 +453,17 @@ where
     #[must_use]
     pub fn state(&self) -> ConnectionState {
         *self.state_rx.borrow()
+    }
+
+    /// How many connections have been opened so far, the current one included.
+    ///
+    /// A [`ConnectionState::Connected`] read from [`Self::state_receiver`] is a reconnect when
+    /// this is above 1. The state channel keeps only the latest state, so a connection that
+    /// closes within milliseconds can come and go unseen; the count cannot be missed that way. It
+    /// is raised before its connection's `Connected` is sent, so it is never behind a state read.
+    #[must_use]
+    pub fn connections(&self) -> u64 {
+        self.connections.load(Ordering::Acquire)
     }
 
     /// Subscribe to incoming messages.

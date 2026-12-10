@@ -106,6 +106,15 @@ impl SubscriptionManager {
 
     /// Start the reconnection handler that re-subscribes on connection recovery.
     pub fn start_reconnection_handler(self: &Arc<Self>) {
+        self.spawn_reconnection_handler(std::future::ready(()));
+    }
+
+    /// Spawns the reconnection handler, which waits for `held` before it reads a state change: a
+    /// test's way to keep the task back, as a busy runtime can.
+    fn spawn_reconnection_handler(
+        self: &Arc<Self>,
+        held: impl Future<Output = ()> + Send + 'static,
+    ) {
         // Weak, so the handler does not keep alive the connection it watches. Held strongly, its
         // `ConnectionManager` kept a sender open that the connection loop waits to see closed
         // before it stops, while the handler waited for the loop to stop before letting go: a
@@ -114,7 +123,7 @@ impl SubscriptionManager {
         let mut state_rx = self.connection.state_receiver();
 
         tokio::spawn(async move {
-            let mut was_connected = state_rx.borrow().is_connected();
+            held.await;
 
             loop {
                 // Wait for next state change
@@ -127,14 +136,17 @@ impl SubscriptionManager {
 
                 match state {
                     ConnectionState::Connected { .. } => {
-                        if was_connected {
+                        let Some(this) = this.upgrade() else { break };
+                        // Any connection after the first is a reconnect, whether or not its
+                        // predecessor's states were seen: a first connection that closed before
+                        // this task woke leaves a single `Connected` for two connections, and the
+                        // second, with nothing queued, would send PING first and be closed.
+                        if this.connection.connections() > 1 {
                             // Reconnect to subscriptions
                             #[cfg(feature = "tracing")]
                             tracing::debug!("WebSocket reconnected, re-establishing subscriptions");
-                            let Some(this) = this.upgrade() else { break };
                             this.resubscribe_all();
                         }
-                        was_connected = true;
                     }
                     ConnectionState::Disconnected => {
                         // Connection permanently closed
@@ -566,5 +578,108 @@ impl SubscriptionManager {
         });
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures::StreamExt as _;
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+    use crate::ws::config::{Config, ReconnectConfig};
+
+    /// The first connection can close before the reconnection handler wakes. The handler reads a
+    /// `watch`, which keeps only the latest state, so it sees one `Connected` for two connections.
+    /// It must still re-subscribe the second, or that socket's first frame is a PING, which
+    /// Polymarket answers by closing it with 1008.
+    #[tokio::test]
+    async fn resubscribes_when_the_first_connection_closes_before_the_handler_wakes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The server reports each connection once it is open, then its first text frame.
+        let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<usize>();
+        let (first_tx, mut first_rx) = mpsc::unbounded_channel::<(usize, String)>();
+
+        tokio::spawn(async move {
+            for n in 1.. {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                _ = opened_tx.send(n);
+                let first = loop {
+                    match socket.next().await {
+                        Some(Ok(Message::Text(text))) => break text.to_string(),
+                        Some(Ok(_)) => {}
+                        _ => return,
+                    }
+                };
+                _ = first_tx.send((n, first));
+                if n == 1 {
+                    // The first connection closes the moment it has subscribed.
+                    drop(socket.close(None).await);
+                } else {
+                    tokio::spawn(async move { while socket.next().await.is_some() {} });
+                }
+            }
+        });
+
+        let config = Config {
+            heartbeat_interval: Duration::from_millis(500),
+            reconnect: ReconnectConfig {
+                initial_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(10),
+                ..ReconnectConfig::default()
+            },
+            ..Config::default()
+        };
+
+        let interest = Arc::new(InterestTracker::new());
+        let connection =
+            ConnectionManager::new(format!("ws://{addr}"), config, Arc::clone(&interest)).unwrap();
+        let manager = Arc::new(SubscriptionManager::new(connection.clone(), interest));
+        let (release, held) = oneshot::channel::<()>();
+        manager.spawn_reconnection_handler(async move {
+            drop(held.await);
+        });
+
+        let asset = U256::from(1_u64);
+        let _stream = manager.subscribe_market(vec![asset]).unwrap();
+
+        let wait = Duration::from_secs(5);
+        let (n, first) = timeout(wait, first_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(n, 1);
+        assert!(
+            first.starts_with('{'),
+            "the first connection sent {first:?}"
+        );
+
+        // Hold the handler until the second connection is up, so the first one's `Connected`,
+        // `Reconnecting` and `Connecting` are all overwritten before it reads a state.
+        assert_eq!(timeout(wait, opened_rx.recv()).await.unwrap(), Some(1));
+        assert_eq!(timeout(wait, opened_rx.recv()).await.unwrap(), Some(2));
+        timeout(wait, async {
+            while !connection.state().is_connected() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+
+        let (n, first) = timeout(wait, first_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(n, 2);
+        assert!(
+            first.starts_with('{') && first.contains(&asset.to_string()),
+            "the reconnected socket sent {first:?} before its subscription"
+        );
     }
 }
