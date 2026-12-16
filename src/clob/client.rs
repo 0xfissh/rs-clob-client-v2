@@ -442,6 +442,12 @@ pub struct Config {
     /// Default builder code inherited by orders built via [`Client::limit_order`] or
     /// [`Client::market_order`] when not set on the order itself.
     builder_code: Option<B256>,
+    /// Whether posting an order that matched waits for its trades to settle, polling them for
+    /// up to 30 seconds to fill in [`PostOrderResponse::transaction_hashes`]. On by default. Turn
+    /// it off where the caller answers someone waiting on the order: the match is final when the
+    /// post returns, and the hashes stay reachable through `trade_ids`.
+    #[builder(default = true)]
+    resolve_transaction_hashes: bool,
     #[cfg(feature = "heartbeats")]
     #[builder(default = Duration::from_secs(5))]
     /// How often the [`Client`] will automatically submit heartbeats. The default is five (5) seconds.
@@ -454,6 +460,7 @@ impl Default for Config {
             use_server_time: false,
             geoblock_host: None,
             builder_code: None,
+            resolve_transaction_hashes: true,
             #[cfg(feature = "heartbeats")]
             heartbeat_interval: Duration::from_secs(5),
         }
@@ -1907,7 +1914,7 @@ impl<K: Kind> Client<Authenticated<K>> {
         let result = crate::request(&self.inner.client, request, Some(headers)).await;
         self.invalidate_version_if_mismatch(&result).await;
         let response = result?;
-        if defer_exec {
+        if defer_exec || !self.inner.config.resolve_transaction_hashes {
             return Ok(response);
         }
         Ok(self.resolve_transaction_hashes(response).await)
@@ -1950,7 +1957,7 @@ impl<K: Kind> Client<Authenticated<K>> {
             })
             .flat_map(|(_, response)| response.trade_ids.iter().cloned())
             .collect();
-        if pending_trade_ids.is_empty() {
+        if pending_trade_ids.is_empty() || !self.inner.config.resolve_transaction_hashes {
             return Ok(responses);
         }
 

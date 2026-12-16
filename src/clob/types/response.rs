@@ -404,7 +404,11 @@ pub struct TradeResponse {
     pub asset_id: U256,
     pub side: Side,
     pub size: Decimal,
-    pub fee_rate_bps: Decimal,
+    /// The trade's fee rate. The CLOB has sent it as `""`, so an empty or
+    /// missing value is `None` rather than a failed read of the whole trade.
+    #[serde(default)]
+    #[serde_as(as = "NoneAsEmptyString")]
+    pub fee_rate_bps: Option<Decimal>,
     pub price: Decimal,
     pub status: TradeStatusType,
     #[serde_as(as = "TimestampSeconds<String>")]
@@ -529,6 +533,7 @@ pub struct UserInfo {
 }
 
 #[non_exhaustive]
+#[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize, Builder, PartialEq)]
 #[builder(on(String, into))]
 pub struct MakerOrder {
@@ -537,7 +542,12 @@ pub struct MakerOrder {
     pub maker_address: Address,
     pub matched_amount: Decimal,
     pub price: Decimal,
-    pub fee_rate_bps: Decimal,
+    /// The maker's fee rate. Since about 2026-12-16 the CLOB sends `""` here,
+    /// which failed the read of every trade with a maker; empty or missing is
+    /// `None`.
+    #[serde(default)]
+    #[serde_as(as = "NoneAsEmptyString")]
+    pub fee_rate_bps: Option<Decimal>,
     pub asset_id: U256,
     pub outcome: String,
     pub side: Side,

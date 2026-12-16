@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::common::{
     POLY_ADDRESS, POLY_API_KEY, POLY_PASSPHRASE, PRIVATE_KEY, create_authenticated,
-    ensure_requirements, token_1, token_2,
+    create_authenticated_with, ensure_requirements, token_1, token_2,
 };
 
 mod unauthenticated {
@@ -1815,6 +1815,46 @@ mod authenticated {
     }
 
     #[tokio::test]
+    async fn post_order_should_not_resolve_when_config_turns_it_off() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let config = Config::builder()
+            .use_server_time(true)
+            .resolve_transaction_hashes(false)
+            .build();
+        let client = create_authenticated_with(&server, config).await?;
+
+        ensure_requirements(&server, token_1(), TickSize::Hundredth);
+
+        let order_mock = server.mock(|when, then| {
+            when.method(POST).path("/order");
+            then.status(StatusCode::OK).json_body(json!({
+                "error_msg": "",
+                "makingAmount": "50",
+                "orderID": "0x23b457271bce9fa09b4f79125c9ec09e968235a462de82e318ef4eb6fe0ffeb0",
+                "status": "matched",
+                "success": true,
+                "takingAmount": "100",
+                "tradeIDs": ["trade-1"]
+            }));
+        });
+        let trades_mock = server.mock(|when, then| {
+            when.method(GET).path("/data/trades");
+            then.status(StatusCode::OK).json_body(trades_page(&[]));
+        });
+
+        let signer = LocalSigner::from_str(PRIVATE_KEY)?.with_chain_id(Some(POLYGON));
+        let signed_order = client.sign(&signer, SignableOrder::default()).await?;
+        let response = client.post_order(signed_order).await?;
+
+        assert_eq!(response.trade_ids, vec!["trade-1"]);
+        assert!(response.transaction_hashes.is_empty());
+        order_mock.assert();
+        trades_mock.assert_calls(0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn post_order_should_exclude_failed_trades_from_resolved_hashes() -> anyhow::Result<()> {
         let server = MockServer::start();
         let client = create_authenticated(&server).await?;
@@ -2024,6 +2064,50 @@ mod authenticated {
 
         assert_eq!(response.data.len(), 1);
         assert_eq!(response.data[0].transaction_hash, B256::ZERO);
+        mock.assert();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trades_should_tolerate_empty_fee_rates() -> anyhow::Result<()> {
+        let server = MockServer::start();
+        let client = create_authenticated(&server).await?;
+
+        // As the CLOB sent it on 2026-12-16: `fee_rate_bps` empty on the maker's order, which
+        // failed the read of the whole page.
+        let mut trade = trade_json(
+            "trade-1",
+            "MINED",
+            "0x2369f69af45a559ad6e769d3d209d2379af9d412315e27b9283594a6392557b6",
+        );
+        trade["fee_rate_bps"] = json!("");
+        trade["maker_orders"] = json!([{
+            "order_id": "0xmaker",
+            "owner": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            "maker_address": "0x2222222222222222222222222222222222222222",
+            "matched_amount": "12.5",
+            "price": "0.42",
+            "fee_rate_bps": "",
+            "asset_id": token_1(),
+            "outcome": "YES",
+            "side": "SELL"
+        }]);
+
+        let mock = server.mock(|when, then| {
+            when.method(GET)
+                .path("/data/trades")
+                .query_param("id", "trade-1");
+            then.status(StatusCode::OK).json_body(trades_page(&[trade]));
+        });
+
+        let request = TradesRequest::builder().id("trade-1").build();
+        let response = client.trades(&request, None).await?;
+
+        assert_eq!(response.data.len(), 1);
+        assert_eq!(response.data[0].fee_rate_bps, None);
+        assert_eq!(response.data[0].maker_orders[0].fee_rate_bps, None);
+        assert_eq!(response.data[0].maker_orders[0].matched_amount, dec!(12.5));
         mock.assert();
 
         Ok(())
